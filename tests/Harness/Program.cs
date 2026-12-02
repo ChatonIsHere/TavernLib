@@ -22,6 +22,9 @@ using TavernLib.Backend.Mods;
 //   validaterepo <baseUrl>                               what `modmanager addrepo` checks before adding a repo
 //   mods <gameDir>                                       ModParity.LocalMods, the list an in-game join sends
 //   reason <count>                                       ModParity.RefusalReason for that many missing mods: bytes, listed
+//   official <dir> <url,url,...>                         FetchIndexes over TrustedRepos with those user repos, each URL
+//                                                        served from <dir>/<URL with non-alphanumerics as _>: the repos,
+//                                                        each merged mod's pick and whose withdrawal and replacement count
 static class Program
 {
     static readonly Assembly Lib = typeof(ModVersion).Assembly;
@@ -74,6 +77,26 @@ static class Program
                 var listed = JsonConvert.DeserializeObject<List<TavernLib.Backend.Auth.ModParity.RequiredMod>>(
                     reason.Substring(TavernLib.Backend.Auth.ModParity.MismatchReasonPrefix.Length));
                 Console.WriteLine($"{System.Text.Encoding.UTF8.GetByteCount(reason)} {listed.Count}");
+                return 0;
+            }
+            case "official":
+            {
+                _served = args[1];
+                _download = new MonoMod.RuntimeDetour.Hook(typeof(TavernLib.Backend.NativeHttp).GetMethod("Download"),
+                    typeof(Program).GetMethod(nameof(ServeDownload), BindingFlags.NonPublic | BindingFlags.Static));
+                var user = args[2].Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                var urls = new TavernLib.Backend.Server.Configs.TrustedRepos { Repos = user.Select((u, i) => (u, i)).ToDictionary(p => $"u{p.i}", p => p.u) }
+                    .EffectiveRepoUrls();
+                var index = new ModRepoClient(new TavernLib.Backend.NativeHttp(), urls).FetchIndexes();
+                Console.WriteLine(JsonConvert.SerializeObject(new
+                {
+                    repos = urls,
+                    mods = index.Select(s => $"{s.Id}@{s.Major} {s.Highest} {s.SourceRepo}").OrderBy(s => s, StringComparer.Ordinal),
+                    withdrawn = index.Withdrawn.Select(w => (w.ModId, w.Version)).Distinct()
+                        .Select(k => $"{k.ModId}@{k.Version} {index.WithdrawalOf(k.ModId, k.Version).SourceRepo}").OrderBy(s => s, StringComparer.Ordinal),
+                    replaced = index.Replaced.Select(r => r.OldId).Distinct()
+                        .Select(id => $"{id} {ModIndex.ReplacementOfUnlisted(index, id)?.By ?? "-"}").OrderBy(s => s, StringComparer.Ordinal),
+                }));
                 return 0;
             }
             case "mods":
@@ -171,7 +194,7 @@ static class Program
                 catch (ModManagerException e) { Console.WriteLine("refused: " + e.Message); }
                 return 0;
             default:
-                Console.Error.WriteLine("usage: reconcile|snap|select|parity|verify|list|manifest|refresh|build|resolve|format|validaterepo ...");
+                Console.Error.WriteLine("usage: reconcile|snap|select|parity|verify|list|manifest|refresh|build|resolve|format|validaterepo|reason|mods|official ...");
                 return 2;
         }
     }
@@ -209,6 +232,19 @@ static class Program
         var sync = Lib.GetType("TavernLib.Backend.Mods.MelonModFolders").GetMethod("Sync", BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public);
         sync.Invoke(null, new object[] { gameDir, target });
         return modDirs.ToList();
+    }
+
+    static string _served;
+    static object _download;
+
+    // NativeHttp.Download for the official mode: a URL's file under _served, or not found.
+    static void ServeDownload(Action<TavernLib.Backend.NativeHttp, string, Stream, DateTime, TimeSpan, long> orig,
+        TavernLib.Backend.NativeHttp self, string url, Stream destination, DateTime deadlineUtc, TimeSpan stallTimeout, long maxBytes)
+    {
+        var file = Path.Combine(_served, System.Text.RegularExpressions.Regex.Replace(url, "[^A-Za-z0-9]", "_"));
+        if (!File.Exists(file)) throw new IOException($"HTTP 404 for {url}");
+        var bytes = File.ReadAllBytes(file);
+        destination.Write(bytes, 0, bytes.Length);
     }
 
     static JObject ModRecord_ParseFile(string path)
